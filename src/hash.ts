@@ -12,7 +12,7 @@ import
 } 
     from './alg/base';
 
-export { Cyrb64Hash, MurmurHash3, Sha256Hash, type BitLength, type Encoding };
+export { objectHash, Cyrb64Hash, MurmurHash3, Sha256Hash, type BitLength, type Encoding };
 
 const UTF8_ENCODER = new TextEncoder();
 
@@ -31,6 +31,7 @@ export interface CustomHasher
 {
     update( data: any )              : unknown
     updateBytes?( bytes: Uint8Array ): unknown
+    reset?()                         : unknown
     digest( encoding?: any )         : Uint8Array | ArrayBuffer | ArrayBufferView | number[] | string
 }
 
@@ -86,7 +87,7 @@ class HasherAdapter implements Accumulator
 
             if( val.constructor !== Uint8Array || len !== val.byteLength )
             {
-                return new Uint8Array( val.buffer, val.byteOffset, len );
+                return new Uint8Array( val.subarray( 0, len ));
             }
 
             return val;
@@ -116,6 +117,16 @@ function createSha256Hasher( bitLength: BitLength ): HasherAdapter
 
     return new HasherAdapter( new Sha256Hash( bitLength ));
 }
+
+function validateCustomHasher( instance: any ): void
+{
+    if( !instance || typeof instance !== 'object' || typeof instance.update !== 'function' || typeof instance.digest !== 'function' )
+    {
+        throw new TypeError( 'Invalid custom hasher: expected an object with update() and digest() methods.' );
+    }
+}
+
+const CLASS_RE = /^class\b/;
 
 function createHasher( opt: any, bitLength?: BitLength ): HasherAdapter
 {
@@ -161,7 +172,15 @@ function createHasher( opt: any, bitLength?: BitLength ): HasherAdapter
     {
         let instance: any;
 
-        try
+        if( opt.prototype === undefined )
+        {
+            instance = bitLength !== undefined ? opt( bitLength ) : opt();
+        }
+        else if( CLASS_RE.test( Function.prototype.toString.call( opt )))
+        {
+            instance = bitLength !== undefined ? new opt( bitLength ) : new opt();
+        }
+        else
         {
             instance = bitLength !== undefined ? opt( bitLength ) : opt();
 
@@ -170,22 +189,20 @@ function createHasher( opt: any, bitLength?: BitLength ): HasherAdapter
                 instance = bitLength !== undefined ? new opt( bitLength ) : new opt();
             }
         }
-        catch( _ )
-        {
-            instance = bitLength !== undefined ? new opt( bitLength ) : new opt();
-        }
+
+        validateCustomHasher( instance );
 
         return new HasherAdapter( instance, bitLength ? bitLength / 8 : undefined );
     }
 
     if( typeof opt === 'object' && opt !== null )
     {
+        validateCustomHasher( opt );
+
         return new HasherAdapter( opt, bitLength ? bitLength / 8 : undefined );
     }
 
-    const b = bitLength ?? 64;
-
-    return new HasherAdapter( new Cyrb64Hash( b ));
+    throw new TypeError( 'Invalid hasher option.' );
 }
 
 function createConfiguredHasher( options: Partial<ObjectStringifyOptions> ): { hasher : HasherAdapter, encoding : Encoding }
@@ -243,7 +260,14 @@ function isPlainObject( val: any ): boolean
 
     const proto = Object.getPrototypeOf( val );
 
-    return proto === null || proto === Object.prototype;
+    if( proto === null || proto === Object.prototype ){ return true }
+
+    return Object.getPrototypeOf( proto ) === null && proto.constructor?.name === 'Object';
+}
+
+function shouldSerializeExcludedValue( val: any ): boolean
+{
+    return Array.isArray( val ) || isPlainObject( val );
 }
 
 function getIndexHash( val: Function | object ): string
@@ -492,22 +516,24 @@ function _objectStringify( obj: any, visited: Set<any>, options: NormalizedStrin
 
         if( !isArr && !isPlain )
         {
-            if( obj instanceof Date )
-            {
-                const time = obj.getTime();
+            const tag = Object.prototype.toString.call( obj );
 
-                return Number.isNaN( time ) ? 'Date(Invalid Date)' : obj.toISOString();
+            if( obj instanceof Date || tag === '[object Date]' )
+            {
+                const time = Date.prototype.getTime.call( obj );
+
+                return Number.isNaN( time ) ? 'Date(Invalid Date)' : Date.prototype.toISOString.call( obj );
             }
 
-            if( obj instanceof RegExp )
+            if( obj instanceof RegExp || tag === '[object RegExp]' )
             {
                 return `RegExp(${ obj.source.length }:${ obj.source },${ obj.flags })`;
             }
 
-            if( obj instanceof Error )
+            if( obj instanceof Error || tag === '[object Error]' )
             {
-                const name = obj.name || 'Error';
-                const msg = obj.message || '';
+                const name = String( obj.name || 'Error' );
+                const msg = String( obj.message || '' );
                 let out = `Error(${ name.length }:${ name },${ msg.length }:${ msg }`;
 
                 if( 'cause' in obj && ( obj as any ).cause !== undefined )
@@ -523,12 +549,12 @@ function _objectStringify( obj: any, visited: Set<any>, options: NormalizedStrin
                 return out + ')';
             }
 
-            if( obj instanceof URL )
+            if( obj instanceof URL || tag === '[object URL]' )
             {
                 return 'URL(' + obj.href + ')';
             }
 
-            if( typeof URLSearchParams !== 'undefined' && obj instanceof URLSearchParams )
+            if(( typeof URLSearchParams !== 'undefined' && obj instanceof URLSearchParams ) || tag === '[object URLSearchParams]' )
             {
                 return 'URLSearchParams(' + obj.toString() + ')';
             }
@@ -538,28 +564,34 @@ function _objectStringify( obj: any, visited: Set<any>, options: NormalizedStrin
                 obj instanceof Number ||
                 obj instanceof Boolean ||
                 ( typeof Symbol !== 'undefined' && obj instanceof Symbol ) ||
-                ( typeof BigInt !== 'undefined' && obj instanceof BigInt )
+                ( typeof BigInt !== 'undefined' && obj instanceof BigInt ) ||
+                tag === '[object String]' ||
+                tag === '[object Number]' ||
+                tag === '[object Boolean]' ||
+                tag === '[object Symbol]' ||
+                tag === '[object BigInt]'
             )
             {
                 return _objectStringify( obj.valueOf(), visited, options );
             }
 
-            const isSharedBuf = typeof SharedArrayBuffer !== 'undefined' && obj instanceof SharedArrayBuffer;
+            const isArrayBuf = obj instanceof ArrayBuffer || tag === '[object ArrayBuffer]';
+            const isSharedBuf = ( typeof SharedArrayBuffer !== 'undefined' && obj instanceof SharedArrayBuffer ) || tag === '[object SharedArrayBuffer]';
 
-            if( obj instanceof ArrayBuffer || isSharedBuf || ArrayBuffer.isView( obj ))
+            if( isArrayBuf || isSharedBuf || ArrayBuffer.isView( obj ))
             {
                 const view = ArrayBuffer.isView( obj )
                     ? new Uint8Array( obj.buffer, obj.byteOffset, obj.byteLength )
                     : new Uint8Array( obj as ArrayBuffer );
 
-                const typeName = obj instanceof ArrayBuffer
+                const typeName = isArrayBuf
                     ? 'ArrayBuffer'
                     : ( isSharedBuf ? 'SharedArrayBuffer' : ( obj.constructor?.name || 'ArrayBufferView' ));
 
                 return `${ typeName }(${ view.byteLength }:${ bytesToHex( view ) })`;
             }
 
-            if( obj instanceof Set )
+            if( obj instanceof Set || tag === '[object Set]' )
             {
                 const items: string[] = [];
 
@@ -579,7 +611,7 @@ function _objectStringify( obj: any, visited: Set<any>, options: NormalizedStrin
                 return 'Set{' + items.join( ',' ) + '}';
             }
 
-            if( obj instanceof Map )
+            if( obj instanceof Map || tag === '[object Map]' )
             {
                 const entries: string[] = [];
 
@@ -602,22 +634,22 @@ function _objectStringify( obj: any, visited: Set<any>, options: NormalizedStrin
                 return 'Map{' + entries.join( ',' ) + '}';
             }
 
-            if( obj instanceof Promise )
+            if( obj instanceof Promise || tag === '[object Promise]' )
             {
                 return 'Promise(pending)';
             }
 
-            if( typeof WeakRef !== 'undefined' && obj instanceof WeakRef )
+            if(( typeof WeakRef !== 'undefined' && obj instanceof WeakRef ) || tag === '[object WeakRef]' )
             {
                 return 'WeakRef(' + _objectStringify( obj.deref(), visited, options ) + ')';
             }
 
-            if( typeof WeakMap !== 'undefined' && obj instanceof WeakMap )
+            if(( typeof WeakMap !== 'undefined' && obj instanceof WeakMap ) || tag === '[object WeakMap]' )
             {
                 return 'WeakMap(opaque)';
             }
 
-            if( typeof WeakSet !== 'undefined' && obj instanceof WeakSet )
+            if(( typeof WeakSet !== 'undefined' && obj instanceof WeakSet ) || tag === '[object WeakSet]' )
             {
                 return 'WeakSet(opaque)';
             }
@@ -637,7 +669,15 @@ function _objectStringify( obj: any, visited: Set<any>, options: NormalizedStrin
         {
             if( options.sortArrays )
             {
-                const items = obj.map(( v: any ) => _objectStringify( v, visited, options ));
+                const items = new Array<string>( obj.length );
+
+                for( let i = 0; i < obj.length; ++i )
+                {
+                    const el = obj[i];
+                    items[i] = ( !options.excludeValues || shouldSerializeExcludedValue( el ))
+                        ? _objectStringify( el, visited, options )
+                        : '';
+                }
 
                 items.sort();
 
@@ -649,7 +689,13 @@ function _objectStringify( obj: any, visited: Set<any>, options: NormalizedStrin
             for( let i = 0; i < obj.length; ++i )
             {
                 if( i > 0 ){ out += ',' }
-                out += _objectStringify( obj[i], visited, options );
+
+                const el = obj[i];
+
+                if( !options.excludeValues || shouldSerializeExcludedValue( el ))
+                {
+                    out += _objectStringify( el, visited, options );
+                }
             }
 
             return out + ']';
@@ -685,7 +731,7 @@ function _objectStringify( obj: any, visited: Set<any>, options: NormalizedStrin
 
             out += ( hasWritten ? ',' : '' ) + serializeString( key ) + ':';
 
-            if( !options.excludeValues )
+            if( !options.excludeValues || shouldSerializeExcludedValue( val ))
             {
                 out += _objectStringify( val, visited, options );
             }
@@ -697,7 +743,7 @@ function _objectStringify( obj: any, visited: Set<any>, options: NormalizedStrin
 
         if( rawSymbols.length > 0 )
         {
-            const symKeys: symbol[] = [];
+            const symEntries: { sym : symbol, val : any }[] = [];
 
             for( let i = 0; i < rawSymbols.length; ++i )
             {
@@ -711,38 +757,42 @@ function _objectStringify( obj: any, visited: Set<any>, options: NormalizedStrin
                 }
                 else if( options.excludeKeysSet && options.excludeKeysSet.has( sym )){ continue }
 
-                if( options.ignoreUndefinedProperties && obj[sym] === undefined ){ continue }
+                const val = obj[sym];
 
-                symKeys.push( sym );
+                if( options.ignoreUndefinedProperties && val === undefined ){ continue }
+
+                symEntries.push({ sym, val });
             }
 
             let dupSymValues: Map<symbol, string> | undefined;
 
-            if( symKeys.length > 1 )
+            if( symEntries.length > 1 )
             {
                 const descCounts = new Map<string, number>();
 
-                for( let i = 0; i < symKeys.length; ++i )
+                for( let i = 0; i < symEntries.length; ++i )
                 {
-                    const desc = symKeys[i].description ?? '';
+                    const desc = symEntries[i].sym.description ?? '';
                     descCounts.set( desc, ( descCounts.get( desc ) ?? 0 ) + 1 );
                 }
 
-                if( !options.excludeValues && descCounts.size < symKeys.length )
+                if( descCounts.size < symEntries.length )
                 {
                     dupSymValues = new Map<symbol, string>();
                     const sameRefValues = new Map<any, string>();
 
-                    for( let i = 0; i < symKeys.length; ++i )
+                    for( let i = 0; i < symEntries.length; ++i )
                     {
-                        const sym = symKeys[i];
+                        const { sym, val: symVal } = symEntries[i];
                         const desc = sym.description ?? '';
 
                         if(( descCounts.get( desc ) ?? 0 ) > 1 )
                         {
-                            const symVal = obj[sym];
-
-                            if( sameRefValues.has( symVal ))
+                            if( options.excludeValues && !shouldSerializeExcludedValue( symVal ))
+                            {
+                                dupSymValues.set( sym, '' );
+                            }
+                            else if( sameRefValues.has( symVal ))
                             {
                                 dupSymValues.set( sym, sameRefValues.get( symVal )! );
                             }
@@ -756,10 +806,10 @@ function _objectStringify( obj: any, visited: Set<any>, options: NormalizedStrin
                     }
                 }
 
-                symKeys.sort(( a, b ) =>
+                symEntries.sort(( a, b ) =>
                 {
-                    const aDesc = a.description ?? '';
-                    const bDesc = b.description ?? '';
+                    const aDesc = a.sym.description ?? '';
+                    const bDesc = b.sym.description ?? '';
 
                     if( aDesc !== bDesc )
                     {
@@ -768,8 +818,8 @@ function _objectStringify( obj: any, visited: Set<any>, options: NormalizedStrin
 
                     if( dupSymValues )
                     {
-                        const aVal = dupSymValues.get( a )!;
-                        const bVal = dupSymValues.get( b )!;
+                        const aVal = dupSymValues.get( a.sym )!;
+                        const bVal = dupSymValues.get( b.sym )!;
 
                         if( aVal !== bVal )
                         {
@@ -781,25 +831,19 @@ function _objectStringify( obj: any, visited: Set<any>, options: NormalizedStrin
                 });
             }
 
-            for( let i = 0; i < symKeys.length; ++i )
+            for( let i = 0; i < symEntries.length; ++i )
             {
-                const sym = symKeys[i];
-                const val = obj[sym];
-
-                if( options.ignoreUndefinedProperties && val === undefined ){ continue }
+                const { sym, val } = symEntries[i];
 
                 out += ( hasWritten ? ',' : '' ) + formatSymbolToken( sym ) + ':';
 
-                if( !options.excludeValues )
+                if( dupSymValues && dupSymValues.has( sym ))
                 {
-                    if( dupSymValues && dupSymValues.has( sym ))
-                    {
-                        out += dupSymValues.get( sym )!;
-                    }
-                    else
-                    {
-                        out += _objectStringify( val, visited, options );
-                    }
+                    out += dupSymValues.get( sym )!;
+                }
+                else if( !options.excludeValues || shouldSerializeExcludedValue( val ))
+                {
+                    out += _objectStringify( val, visited, options );
                 }
 
                 hasWritten = true;
@@ -857,8 +901,25 @@ export class Hasher
 
     constructor( options: Partial<ObjectStringifyOptions> = EMPTY_OPTIONS )
     {
-        this.#options = options;
-        this.#stringifyOptions = normalizeStringifyOptions( options );
+        this.#options = { ...options };
+        this.#stringifyOptions = normalizeStringifyOptions( this.#options );
+
+        createConfiguredHasher( this.#options );
+
+        if( typeof this.#options.hasher === 'object' && this.#options.hasher !== null && typeof ( this.#options.hasher as CustomHasher ).reset !== 'function' )
+        {
+            throw new TypeError( 'Reusable Hasher requires a hasher factory, class constructor, or a CustomHasher instance with a reset() method.' );
+        }
+    }
+
+    #prepareHasher(): { hasher : HasherAdapter, encoding : Encoding }
+    {
+        if( typeof this.#options.hasher === 'object' && this.#options.hasher !== null )
+        {
+            ( this.#options.hasher as CustomHasher ).reset!();
+        }
+
+        return createConfiguredHasher( this.#options );
     }
 
     stringify( obj: any ): string
@@ -868,11 +929,20 @@ export class Hasher
 
     hash( obj: any ): string
     {
-        const { hasher: mainHasher, encoding } = createConfiguredHasher( this.#options );
+        const { hasher: mainHasher, encoding } = this.#prepareHasher();
 
         mainHasher.update( _objectStringify( obj, acquireVisited(), this.#stringifyOptions ));
 
         return digestToString( mainHasher, encoding );
+    }
+
+    hashBytes( obj: any ): Uint8Array
+    {
+        const { hasher: mainHasher } = this.#prepareHasher();
+
+        mainHasher.update( _objectStringify( obj, acquireVisited(), this.#stringifyOptions ));
+
+        return mainHasher.digest( true ) as Uint8Array;
     }
 
     createHash(): StreamingHash
@@ -887,11 +957,12 @@ export class StreamingHash
     #stringifyOptions : NormalizedStringifyOptions;
     #hasher!          : HasherAdapter;
     #encoding!        : Encoding;
+    #initialized      : boolean = false;
 
     constructor( options: Partial<ObjectStringifyOptions> = EMPTY_OPTIONS )
     {
-        this.#options = options;
-        this.#stringifyOptions = normalizeStringifyOptions( options );
+        this.#options = { ...options };
+        this.#stringifyOptions = normalizeStringifyOptions( this.#options );
 
         this.reset();
     }
@@ -918,9 +989,22 @@ export class StreamingHash
 
     reset(): this
     {
+        if( this.#initialized && typeof this.#options.hasher === 'object' && this.#options.hasher !== null )
+        {
+            const custom = this.#options.hasher as CustomHasher;
+
+            if( typeof custom.reset !== 'function' )
+            {
+                throw new TypeError( 'Cannot reset StreamingHash with a CustomHasher instance that does not implement reset().' );
+            }
+
+            custom.reset();
+        }
+
         const configured = createConfiguredHasher( this.#options );
         this.#hasher = configured.hasher;
         this.#encoding = configured.encoding;
+        this.#initialized = true;
 
         return this;
     }

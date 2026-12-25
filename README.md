@@ -46,7 +46,7 @@ Install the package via npm:
 npm install @webergency-utils/object-hash
 ```
 
-No external runtime configuration, peer dependencies, or build setup steps are required.
+No external runtime configuration, peer dependencies, or build setup steps are required. The package supports both ESM and CJS natively, including direct `require('@webergency-utils/object-hash')` as well as named `objectHash` export.
 
 ## Architecture & Internals
 
@@ -162,18 +162,20 @@ export class Hasher
     constructor( options?: Partial<ObjectStringifyOptions> );
     stringify( obj: any ): string;
     hash( obj: any ): string;
+    hashBytes( obj: any ): Uint8Array;
     createHash(): StreamingHash;
 }
 ```
 
 #### Constructor Parameters
 
-* **`options`**: `Partial<ObjectStringifyOptions>` (Optional) - Configuration options.
+* **`options`**: `Partial<ObjectStringifyOptions>` (Optional) - Configuration options (shallow-cloned and validated eagerly; reusable `Hasher` instances require a hasher factory, class constructor, or a `CustomHasher` instance with a `reset()` method).
 
 #### Methods
 
 * **`stringify( obj: any ): string`**: Generates a stable string serialization of `obj` using the configured options.
 * **`hash( obj: any ): string`**: Hashes `obj` and returns the encoded hash digest.
+* **`hashBytes( obj: any ): Uint8Array`**: Hashes `obj` and returns the raw `Uint8Array` digest bytes.
 * **`createHash(): StreamingHash`**: Creates a new stateful `StreamingHash` instance configured with the same options.
 
 ---
@@ -228,21 +230,22 @@ export type Encoding = 'hex' | 'base36' | 'base62' | 'base64' | 'base64url';
 export type Algorithm = 'cyrb64' | 'murmur3' | 'sha256' | 'fast' | 'balanced' | 'strong';
 
 export type CustomHasher = {
-    update( data: string ): void
-    updateBytes?( bytes: Uint8Array ): void
-    digest(): Uint8Array | ArrayBuffer | ArrayBufferView | number[] | string
+    update( data: any ): unknown
+    updateBytes?( bytes: Uint8Array ): unknown
+    reset?(): unknown
+    digest( encoding?: any ): Uint8Array | ArrayBuffer | ArrayBufferView | number[] | string
 };
 
 export type HasherInput =
     | Algorithm
     | CustomHasher
-    | ( () => CustomHasher )
-    | ( new () => CustomHasher );
+    | ( ( bitLength?: BitLength ) => CustomHasher )
+    | ( new ( bitLength?: BitLength ) => CustomHasher );
 
 type BaseOptions = {
     sortArrays                  : boolean
     ignoreUndefinedProperties   : boolean
-    stringify?                  : ( obj: object ) => string | undefined
+    stringify?                  : ( obj: any ) => string | undefined
     bitLength?                  : BitLength
     encoding?                   : Encoding
     excludeKeys?                : Array<string | symbol>
@@ -252,11 +255,11 @@ type BaseOptions = {
 
 type AlgorithmOptions = BaseOptions & {
     algorithm?                  : Algorithm
-    hasher?                     : undefined
+    hasher?                     : never
 };
 
 type HasherOptions = BaseOptions & {
-    algorithm?                  : undefined
+    algorithm?                  : never
     hasher?                     : HasherInput
 };
 ```
@@ -270,7 +273,7 @@ type HasherOptions = BaseOptions & {
 * **`encoding`**: `'hex' | 'base36' | 'base62' | 'base64' | 'base64url'` (Default: `'base36'`) - The string encoding of the hash digest output. Passing an unsupported `encoding` throws an `Error`.
 * **`excludeKeys`**: `Array<string | symbol>` (Optional) - List of string or symbol keys to exclude recursively from plain objects during serialization.
 * **`includeKeys`**: `Array<string | symbol>` (Optional) - Allowlist of string or symbol keys to include recursively. Takes precedence over `excludeKeys` if both are specified.
-* **`excludeValues`**: `boolean` (Optional) - When `true`, hashes only the shape/schema of objects, ignoring property values.
+* **`excludeValues`**: `boolean` (Optional) - When `true`, hashes only the shape/schema of objects and arrays (recursively traversing nested plain objects and arrays while omitting leaf values).
 * **`algorithm`**: `'cyrb64' | 'murmur3' | 'sha256' | 'fast' | 'balanced' | 'strong'` (Default: `'fast'`) - The hashing algorithm to use.
   * `'fast'` and `'cyrb64'` map to `Cyrb64Hash` (default `bitLength`: `64`).
   * `'balanced'` and `'murmur3'` map to `MurmurHash3` (default `bitLength`: `128`).

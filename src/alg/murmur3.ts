@@ -320,6 +320,22 @@ export default class MurmurHash3
         }
     }
 
+    reset(): this
+    {
+        this.#h1_0 = SEED_H1_0;
+        this.#h2_0 = SEED_H2_0;
+        this.#h3_0 = SEED_H3_0;
+        this.#h4_0 = SEED_H4_0;
+        this.#h1_1 = SEED_H1_1;
+        this.#h2_1 = SEED_H2_1;
+        this.#h3_1 = SEED_H3_1;
+        this.#h4_1 = SEED_H4_1;
+        this.#bufLen = 0;
+        this.#totalLen = 0;
+
+        return this;
+    }
+
     digest(): Uint8Array
     {
         const byteLength = this.#bitLength / 8;

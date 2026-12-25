@@ -127,10 +127,11 @@ module.exports.fuzz = function(data) {
 
     // 4. Test core functions
     const strResult = objectHash.objectStringify(payload, options);
+    const directHash = objectHash(payload, options);
     const hashResult = objectHash.default(payload, options);
     const bytesResult = objectHash.objectHashBytes(payload, options);
 
-    if (typeof strResult !== 'string' || typeof hashResult !== 'string' || !(bytesResult instanceof Uint8Array)) {
+    if (typeof strResult !== 'string' || typeof directHash !== 'string' || typeof hashResult !== 'string' || !(bytesResult instanceof Uint8Array)) {
         throw new Error('objectHash / objectStringify / objectHashBytes returned invalid types');
     }
 
@@ -138,14 +139,25 @@ module.exports.fuzz = function(data) {
     const hasher = new objectHash.Hasher(options);
     hasher.stringify(payload);
     hasher.hash(payload);
+    const hasherBytes = hasher.hashBytes(payload);
 
-    // 6. Test StreamingHash API
+    if (!(hasherBytes instanceof Uint8Array)) {
+        throw new Error('Hasher.hashBytes returned invalid type');
+    }
+
+    // 6. Test StreamingHash API and built-in reset()
     const streamer = hasher.createHash();
     streamer.update(payload);
     streamer.update(provider.consumeString(20));
     const streamHash = streamer.digest();
     const streamBytes = streamer.digestBytes();
     streamer.reset();
+
+    const algInstance = new (provider.pickValue([objectHash.Cyrb64Hash, objectHash.MurmurHash3, objectHash.Sha256Hash]))(options.bitLength);
+    algInstance.update(strResult);
+    algInstance.reset();
+    algInstance.update(strResult);
+    algInstance.digest();
 
     if (typeof streamHash !== 'string' || !(streamBytes instanceof Uint8Array)) {
         throw new Error('StreamingHash returned invalid types');

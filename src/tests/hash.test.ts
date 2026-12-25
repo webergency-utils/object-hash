@@ -18,6 +18,7 @@ import
 } 
     from '../alg/base';
 import * as crypto from 'crypto';
+import * as vm from 'node:vm';
 import { execFileSync } from 'child_process';
 import Cyrb64Hash from '../alg/cyrb64';
 import MurmurHash3 from '../alg/murmur3';
@@ -572,10 +573,8 @@ describe( 'object-hash tests', () =>
 
         expect( hashDummy ).toBe( 'dummy_digest' );
 
-        // Test passing primitive value to hasher (covers default fallback)
-        const hashNull = objectHash( obj, { hasher : 42 as any });
-
-        expect( hashNull ).toBeDefined();
+        // Test passing primitive value to hasher throws TypeError
+        expect(() => objectHash( obj, { hasher : 42 as any })).toThrow( TypeError );
 
         // Test determinism with Set/Map sorting under the custom hasher
         const set1 = new Set([ { id : 2 }, { id : 1 } ]);
@@ -1899,6 +1898,201 @@ describe( 'object-hash tests', () =>
                     expect( objectHash( c.val, { algorithm : 'murmur3' })).toBe( c.expected.murmur3 );
                     expect( objectHash( c.val, { algorithm : 'sha256' })).toBe( c.expected.sha256 );
                 }
+            });
+        });
+
+        describe( 'v1.3.0 Hardening and Fixes', () =>
+        {
+            test( 'should support reset() on Cyrb64Hash, MurmurHash3, and Sha256Hash', () =>
+            {
+                for( const Alg of [ Cyrb64Hash, MurmurHash3, Sha256Hash ])
+                {
+                    const h = new Alg();
+                    h.update( 'payload' );
+                    const first = h.digest();
+
+                    h.update( 'extra' );
+                    h.reset();
+                    h.update( 'payload' );
+                    const second = h.digest();
+
+                    expect( second ).toStrictEqual( first );
+                }
+            });
+
+            test( 'should reset built-in hasher instances in Hasher and StreamingHash and expose Hasher.hashBytes()', () =>
+            {
+                const hInst = new Cyrb64Hash( 64 );
+                const hasher = new Hasher({ hasher : hInst, encoding : 'hex' });
+
+                const h1 = hasher.hash({ a : 1 });
+                const h2 = hasher.hash({ a : 1 });
+                const b1 = hasher.hashBytes({ a : 1 });
+                const b2 = hasher.hashBytes({ a : 1 });
+
+                expect( h1 ).toBe( h2 );
+                expect( b1 ).toBeInstanceOf( Uint8Array );
+                expect( b1 ).toStrictEqual( b2 );
+                expect( b1 ).toStrictEqual( objectHashBytes({ a : 1 }, { algorithm : 'cyrb64' }));
+
+                const sInst = new MurmurHash3( 128 );
+                const stream = new StreamingHash({ hasher : sInst, encoding : 'hex' });
+
+                stream.update( 'hello' );
+                const s1 = stream.digest();
+                stream.reset();
+                stream.update( 'hello' );
+                const s2 = stream.digest();
+
+                expect( s1 ).toBe( s2 );
+
+                // Non-resettable custom hasher instance throws on Hasher construction and StreamingHash.reset()
+                const nonResettable = { update : () => {}, digest : () => 'ok' };
+
+                expect(() => new Hasher({ hasher : nonResettable })).toThrow( TypeError );
+
+                const nonResettableStream = new StreamingHash({ hasher : nonResettable });
+                nonResettableStream.update( 'x' );
+                expect( nonResettableStream.digest()).toBe( 'ok' );
+                expect(() => nonResettableStream.reset()).toThrow( TypeError );
+            });
+
+            test( 'should clone options and validate eagerly in Hasher and StreamingHash constructors', () =>
+            {
+                const opts: any = { algorithm : 'cyrb64', encoding : 'hex' };
+                const hasher = new Hasher( opts );
+                const expected = hasher.hash({ a : 1 });
+
+                opts.algorithm = 'sha256';
+                opts.encoding = 'base64';
+
+                expect( hasher.hash({ a : 1 })).toBe( expected );
+                expect(() => new Hasher({ algorithm : 'unknown' as any })).toThrow( 'Unsupported hashing algorithm: unknown' );
+                expect(() => new Hasher({ encoding : 'invalid' as any })).toThrow( 'Invalid encoding' );
+                expect(() => new Hasher({ bitLength : 32 as any })).toThrow( 'Invalid bitLength' );
+            });
+
+            test( 'should reject invalid hasher options and preserve factory errors without double invocation', () =>
+            {
+                expect(() => objectHash({ a : 1 }, { hasher : null as any })).toThrow( TypeError );
+                expect(() => objectHash({ a : 1 }, { hasher : 123 as any })).toThrow( TypeError );
+                expect(() => objectHash({ a : 1 }, { hasher : {} as any })).toThrow( TypeError );
+
+                const arrowFactory = () => { throw new Error( 'real arrow error' ) };
+                expect(() => objectHash({ a : 1 }, { hasher : arrowFactory })).toThrow( 'real arrow error' );
+
+                let calls = 0;
+
+                function plainFactory()
+                {
+                    calls++;
+                    throw new Error( 'real plain error' );
+                }
+
+                expect(() => objectHash({ a : 1 }, { hasher : plainFactory as any })).toThrow( 'real plain error' );
+                expect( calls ).toBe( 1 );
+
+                class ClassHasher
+                {
+                    #buf = '';
+                    update( s: string ) { this.#buf += s }
+                    digest() { return this.#buf }
+                }
+
+                expect( objectHash( 'hi', { hasher : ClassHasher })).toBe( '"hi"' );
+                expect( objectHash( 'hi', { hasher : () => new ClassHasher(), bitLength : 64 })).toBe( '"hi"' );
+            });
+
+            test( 'should hash cross-realm vm plain objects and built-ins deterministically', () =>
+            {
+                const vmObj1 = vm.runInNewContext( '({ a: 1, b: 2 })' );
+                const vmObj2 = vm.runInNewContext( '({ b: 2, a: 1 })' );
+
+                expect( objectStringify( vmObj1 )).toBe( '{"a":1,"b":2}' );
+                expect( objectHash( vmObj1 )).toBe( objectHash( vmObj2 ));
+                expect( objectHash( vmObj1 )).toBe( objectHash({ a : 1, b : 2 }));
+
+                const vmDate = vm.runInNewContext( 'new Date("2026-07-20T07:20:00.000Z")' );
+                const vmRegex = vm.runInNewContext( '/abc/gi' );
+                const vmErr = vm.runInNewContext( 'new Error("cross")' );
+                const vmSet = vm.runInNewContext( 'new Set([2, 1])' );
+                const vmMap = vm.runInNewContext( 'new Map([["b", 2], ["a", 1]])' );
+                const vmBuf = vm.runInNewContext( 'new ArrayBuffer(2)' );
+                const vmStr = vm.runInNewContext( 'new String("x")' );
+
+                expect( objectStringify( vmDate )).toBe( '2026-07-20T07:20:00.000Z' );
+                expect( objectStringify( vmRegex )).toBe( 'RegExp(3:abc,gi)' );
+                expect( objectStringify( vmErr )).toBe( 'Error(5:Error,5:cross)' );
+                expect( objectStringify( vmSet )).toBe( objectStringify( new Set([1, 2])));
+                expect( objectStringify( vmMap )).toBe( objectStringify( new Map([['a', 1], ['b', 2]])));
+                expect( objectStringify( vmBuf )).toBe( objectStringify( new ArrayBuffer( 2 )));
+                expect( objectStringify( vmStr )).toBe( '"x"' );
+            });
+
+            test( 'should serialize sparse arrays consistently with sortArrays: true and false', () =>
+            {
+                const sparse1 = new Array( 2 );
+                // eslint-disable-next-line no-sparse-arrays
+                const sparse2 = [, 'a'];
+
+                expect( objectStringify( sparse1, { sortArrays : false })).toBe( '[undefined,undefined]' );
+                expect( objectStringify( sparse1, { sortArrays : true })).toBe( '[undefined,undefined]' );
+                expect( objectStringify( sparse2, { sortArrays : false })).toBe( '[undefined,"a"]' );
+                expect( objectStringify( sparse2, { sortArrays : true })).toBe( '["a",undefined]' );
+            });
+
+            test( 'should recurse into nested objects and arrays when excludeValues is true', () =>
+            {
+                expect( objectStringify({ a : { b : 1 } }, { excludeValues : true })).toBe( '{"a":{"b":}}' );
+                expect( objectStringify({ a : { x : 1, y : 2 } }, { excludeValues : true })).toBe( '{"a":{"x":,"y":}}' );
+                expect( objectStringify({ a : 123 }, { excludeValues : true })).toBe( '{"a":}' );
+                expect( objectHash({ a : { b : 1 } }, { excludeValues : true })).not.toBe( objectHash({ a : 123 }, { excludeValues : true }));
+
+                // Arrays with excludeValues
+                expect( objectStringify({ a : [ 1, { x : 2 } ] }, { excludeValues : true })).toBe( '{"a":[,{"x":}]}' );
+                expect( objectStringify({ a : [ 1, { x : 2 } ] }, { excludeValues : true, sortArrays : true })).toBe( '{"a":[,{"x":}]}' );
+
+                // Duplicate-description symbols under excludeValues: true sort by nested shape
+                const s1 = Symbol( 'dup' );
+                const s2 = Symbol( 'dup' );
+                const symShape1 = { [s1] : { z : 1 }, [s2] : { a : 1 } };
+                const symShape2 = { [s1] : { a : 9 }, [s2] : { z : 9 } };
+
+                expect( objectStringify( symShape1, { excludeValues : true })).toBe( '{Symbol(3:dup):{"a":},Symbol(3:dup):{"z":}}' );
+                expect( objectHash( symShape1, { excludeValues : true })).toBe( objectHash( symShape2, { excludeValues : true }));
+            });
+
+            test( 'should coerce non-string Error name/message, copy pooled Buffers, and read symbol getters once', () =>
+            {
+                const weirdErr: any = new Error( 'ok' );
+                weirdErr.name = 123;
+                weirdErr.message = 456;
+
+                expect( objectStringify( weirdErr )).toBe( 'Error(3:123,3:456)' );
+
+                // Digest bytes must not retain a pooled Node Buffer 8KB slab
+                const digestBytes = objectHashBytes({ a : 1 }, { algorithm : 'sha256', bitLength : 64 });
+                expect( digestBytes.byteLength ).toBe( 8 );
+                expect( digestBytes.buffer.byteLength ).toBe( 8 );
+
+                // Symbol property getter is invoked only once even with duplicate descriptions
+                let reads = 0;
+                const symA = Symbol( 'same' );
+                const symB = Symbol( 'same' );
+                const getterObj: any = { [symB] : 'b' };
+                Object.defineProperty( getterObj, symA,
+                    {
+                        enumerable : true,
+                        get()
+                        {
+                            reads++;
+
+                            return 'a';
+                        }
+                    });
+
+                expect( objectStringify( getterObj )).toBe( '{Symbol(4:same):"a",Symbol(4:same):"b"}' );
+                expect( reads ).toBe( 1 );
             });
         });
     });

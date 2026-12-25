@@ -197,6 +197,20 @@ export default class Cyrb64Hash
         this.#h2_3 = h2_3;
     }
 
+    reset(): this
+    {
+        this.#h1_0 = SEED_H1_0;
+        this.#h2_0 = SEED_H2_0;
+        this.#h1_1 = SEED_H1_1;
+        this.#h2_1 = SEED_H2_1;
+        this.#h1_2 = SEED_H1_2;
+        this.#h2_2 = SEED_H2_2;
+        this.#h1_3 = SEED_H1_3;
+        this.#h2_3 = SEED_H2_3;
+
+        return this;
+    }
+
     digest(): Uint8Array
     {
         const byteLength = this.#bitLength / 8;
